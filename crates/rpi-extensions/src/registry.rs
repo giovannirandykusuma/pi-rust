@@ -95,6 +95,7 @@ pub struct ExtensionTool {
 
 #[derive(Default, Clone)]
 pub(crate) struct ToolContract {
+    pub renderer: Option<rpi_agent::presentation::ToolRenderer>,
     pub execution_mode: Option<rpi_agent::ToolExecutionMode>,
     pub default_active: Option<bool>,
     pub output: Option<rpi_ai::schema::ToolOutputSchema>,
@@ -139,6 +140,10 @@ impl ToolContract {
                 Ok(namespace)
             })
             .transpose()?;
+        let renderer = parameters
+            .get(rpi_plugin_sdk::TOOL_RENDERER_KEY)
+            .map(|v| rpi_agent::presentation::ToolRenderer::parse(v).ok_or_else(invalid))
+            .transpose()?;
         let execution_mode = parameters
             .get(rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY)
             .map(|mode| match mode.as_str() {
@@ -172,6 +177,7 @@ impl ToolContract {
             }
         };
         Ok(Self {
+            renderer,
             execution_mode,
             default_active,
             output,
@@ -1138,6 +1144,9 @@ impl ExtensionRegistry {
             execution_hooks: self.execution_hooks.clone(),
             tool_hooks: self.tool_hooks.clone(),
             outcome_grants: Default::default(),
+            boundary_grants: Default::default(),
+            input_edit_grants: Default::default(),
+            generated_edit_grants: Default::default(),
             tool_result: self.tool_result.clone(),
             autocomplete: self.autocomplete.clone(),
             argument_suggesters: self.argument_suggesters.clone(),
@@ -1317,6 +1326,9 @@ impl ExtensionRegistry {
 pub struct RegistrySnapshot {
     pub(crate) live_commands: Arc<crate::live_commands::Table>,
     pub(crate) outcome_grants: std::sync::OnceLock<crate::execution_hook::OutcomeGrants>,
+    pub(crate) boundary_grants: std::sync::OnceLock<crate::execution_hook::BoundaryGrants>,
+    pub(crate) input_edit_grants: std::sync::OnceLock<crate::execution_hook::MessageEditGrants>,
+    pub(crate) generated_edit_grants: std::sync::OnceLock<crate::execution_hook::MessageEditGrants>,
     tools: Vec<ExtensionTool>,
     commands: Vec<RegisteredCommand>,
     flags: Vec<RegisteredFlag>,

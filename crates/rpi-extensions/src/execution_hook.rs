@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 mod tool_hooks;
 pub use tool_hooks::ToolOutcomeGrant;
-pub(crate) use tool_hooks::{OutcomeGrants, ToolHook};
+pub(crate) use tool_hooks::{BoundaryGrants, MessageEditGrants, OutcomeGrants, ToolHook};
 
 fn source_name(kind: &str) -> Option<&str> {
     kind.strip_prefix("context_source:").filter(|s| {
@@ -35,7 +35,14 @@ pub(crate) extern "C" fn register(
         }
         // SAFETY: registration lends a valid UTF-8 name for this call.
         let kind = unsafe { kind.as_str() };
-        if matches!(kind, "prepare_arguments" | "tool_outcome") {
+        if matches!(
+            kind,
+            "prepare_arguments"
+                | "tool_outcome"
+                | "message_end_input"
+                | "message_end_edit"
+                | "agent_before_settle"
+        ) {
             return tool_hooks::register(
                 kind,
                 JsonTransformHandler {
@@ -99,6 +106,19 @@ impl RegistrySnapshot {
         match kind {
             "prepare_arguments" => self.tool_hooks.iter().any(|h| h.kind == kind),
             "tool_outcome" => self.outcome_grants.get().is_some_and(|g| !g.is_empty()),
+            "agent_before_settle" => {
+                self.is_active()
+                    && self
+                        .boundary_grants
+                        .get()
+                        .is_some_and(BoundaryGrants::active)
+            }
+            "message_end_input" | "message_end_edit" => {
+                self.is_active()
+                    && self
+                        .message_edit_grants(kind)
+                        .is_some_and(|g| !g.is_empty())
+            }
             _ => self
                 .execution_hooks
                 .iter()
@@ -166,11 +186,28 @@ pub(crate) async fn apply(
     let slot = SLOTS
         .try_acquire()
         .map_err(|_| "execution hook capacity exhausted")?;
-    let binding = tool_hooks::binding(&snapshot, kind);
+    let binding = if kind == "agent_before_settle" {
+        snapshot
+            .boundary_grants
+            .get()
+            .and_then(BoundaryGrants::binding)
+    } else {
+        tool_hooks::binding(&snapshot, kind)
+    };
     let task = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let _keepalive = keepalive;
-        if matches!(kind, "prepare_arguments" | "tool_outcome") {
+        if kind == "agent_before_settle" {
+            return snapshot
+                .boundary_grants
+                .get()
+                .ok_or("settlement policy unavailable")?
+                .apply(&snapshot, &worker_cancel, event, binding);
+        }
+        if matches!(
+            kind,
+            "prepare_arguments" | "tool_outcome" | "message_end_input" | "message_end_edit"
+        ) {
             return tool_hooks::apply(&snapshot, &worker_cancel, kind, event, binding);
         }
         let mut changed = false;

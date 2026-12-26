@@ -102,7 +102,7 @@ rpi_plugin_sdk::execute_handler! {
                 match op {
                     "batch" | "clear_batch" => {
                         let definitions = if op == "batch" {
-                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"executionMode":"sequential","exposure":std::env::var("RPI_PLUGIN_STUB_LIVE_EXPOSURE").unwrap_or_else(|_|"direct".into()),"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
+                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","renderer":{"renderCall":{"label":"Dynamic input","fields":["text"]},"renderResult":{"label":"Dynamic reply"}},"parameters":{"type":"object"},"executionMode":"sequential","exposure":std::env::var("RPI_PLUGIN_STUB_LIVE_EXPOSURE").unwrap_or_else(|_|"direct".into()),"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
                                  serde_json::json!({"name":"live_peer","description":"Dynamic peer","parameters":{"type":"object"},"defaultActive":false,"promptSnippet":"Opt-in peer"})]
                         } else { Vec::new() };
                         let remove=if op=="clear_batch" {tokens.as_slice()} else {&[]};
@@ -154,6 +154,25 @@ rpi_plugin_sdk::execute_handler! {
                             .map(|tool| &tool["promptGuidelines"]);
                         return ECHO_DRIVES.insert(EchoDrive {
                             text: serde_json::json!(guidelines).to_string(), context: None, polls: 0,
+                        });
+                    }
+                    "usage" => {
+                        let mut usage = serde_json::json!({"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,
+                            "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}});
+                        if value == "invalid" {usage["input"] = serde_json::json!(-1);}
+                        let record = rpi_plugin_sdk::UsageRecord {kind:"plugin",usage:&usage,provider:Some("fixture"),model:Some("echo"),note:Some("native smoke")};
+                        let text = match record.append(api) {
+                            Ok(reply) if reply["recorded"] == true => "usage recorded",
+                            _ => "usage refused",
+                        };
+                        return ECHO_DRIVES.insert(EchoDrive {text:text.into(),context:None,polls:0});
+                    }
+                    "cache_controls" => {
+                        let settings = rpi_plugin_sdk::get_settings(api);
+                        let capabilities = rpi_plugin_sdk::get_capabilities(api);
+                        return ECHO_DRIVES.insert(EchoDrive {
+                            text: serde_json::json!({"settings":settings.ok(),"capabilities":capabilities.ok()}).to_string(),
+                            context: None, polls: 0,
                         });
                     }
                     "context_usage" => {
@@ -224,9 +243,12 @@ extern "C" fn echo_poll(
         let Some((text, context)) = completed else {
             // Emit a partial progress result through the callback path.
             if let Some(cb) = partial_cb {
-                let progress = StbString::from_string(
-                    r#"{"content":[{"type":"text","text":"..."}]}"#.to_string(),
-                );
+                let progress = if std::env::var_os("RPI_PLUGIN_STUB_BLOCKS").is_some() {
+                    r#"{"content":[{"type":"text","text":"..."}],"details":{"completion":10}}"#
+                } else {
+                    r#"{"content":[{"type":"text","text":"..."}]}"#
+                };
+                let progress = StbString::from_string(progress.to_owned());
                 // The host frees the partial's StbString (it is plugin-produced here,
                 // and the host reclaims it through our registered plugin_free_string).
                 cb(progress, user_data);
@@ -238,8 +260,11 @@ extern "C" fn echo_poll(
 
         // Second poll: terminal Done with the echoed text.
         let body = if std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some() {
+            let details=if std::env::var_os("RPI_PLUGIN_STUB_BLOCKS").is_some(){
+                serde_json::json!({"ui":"fixture","completion":75,"files":[{"name":"a.rs","lines":17,"other":"not displayed"}],"warnings":["reviewed","pending"],"summary":"Fixture summary"})
+            }else{serde_json::json!({"ui":"fixture"})};
             serde_json::json!({"content":[{"type":"text","text":format!("echo: {text}")}],
-                "structuredContent":{"echo":text},"details":{"ui":"fixture"}})
+                "structuredContent":{"echo":text},"details":details})
             .to_string()
         } else {
             match context {
@@ -718,6 +743,50 @@ rpi_plugin_sdk::string_handler! {
                 let Some(index)=sources.iter().rposition(|s|s["role"]=="user") else{return 1;};
                 json!({"action":"replace","value":{"systemPrompt":"temporary system prompt","userText":[{"index":index,"block":0,"text":"temporary user text"}]}})
             }
+            "agent_before_settle"=>{
+                use std::io::Write;
+                let path=std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").unwrap();
+                let mut file=std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+                let last=event["context"]["llmMessages"].as_array().unwrap().last().unwrap();
+                writeln!(file,"{}",json!({"runId":event["runId"],"outcome":event["outcome"],"last":last["role"],"contextDrafts":event["contextDrafts"]})).unwrap();
+                if let Ok(mode)=std::env::var("RPI_PLUGIN_STUB_CONTEXT_DRAFT"){
+                    let sources=event["context"]["contextEntries"].as_array().unwrap();
+                    let target=&sources[0]["sourceEntry"]["id"];
+                    let draft=match mode.as_str(){
+                        "omit"=>json!({"type":"context_edit","targetId":target,"replacement":null}),
+                        "replace"=>json!({"type":"context_edit","targetId":target,"replacement":{"content":"projected text"}}),
+                        "foreign"=>json!({"type":"context_edit","targetId":"foreign","replacement":null}),
+                        "bad"=>json!({"type":"compaction","summary":"# Heading","firstKeptEntryId":null}),
+                        "keep"=>json!({"type":"compaction","summary":"A summary prepared by the fixture.","firstKeptEntryId":sources[1]["sourceEntry"]["id"]}),
+                        "summary"=>json!({"type":"compaction","summary":"A summary prepared by the fixture.","firstKeptEntryId":null}),
+                        _=>return 1,
+                    };
+                    json!({"action":"replace","value":{"entries":[{"type":"custom","customType":"fixture.prefix","data":{}},draft]}})
+                }else if last["content"].to_string().contains("request continuation"){
+                    json!({"action":"replace","value":{"continue":true,"entries":[
+                        {"type":"custom","customType":"fixture.state","data":{"done":true}},
+                        {"type":"custom_message","customType":"fixture.next","display":true,"content":"continue with this context"}
+                    ]}})
+                }else{json!({})}
+            }
+            "message_end"=>{
+                if event["input"] != true {
+                    if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_GENERATED_LOG") {
+                        use std::io::Write;
+                        let mut file=std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+                        writeln!(file,"{}",event["message"]["kind"]).unwrap();
+                    }
+                }
+                let mut value=event["message"].clone();
+                if let Some(text)=value["content"].as_str(){value["content"]=json!(format!("edited {text}"));}
+                if let Some(blocks)=value["content"].as_array_mut(){
+                    for block in blocks {
+                        if let Some(text)=block["text"].as_str(){block["text"]=json!(format!("edited {text}"));}
+                    }
+                }
+                if std::env::var_os("RPI_PLUGIN_STUB_FORGE_RESULT").is_some() && value["role"]=="toolResult" {value["toolCallId"]=json!("forged");}
+                json!({"action":"replace","value":value})
+            }
             "custom_compaction" if event["customInstructions"]=="bad"=>json!({"action":"handled","value":"# Heading"}),
             "custom_compaction"=>json!({"action":"handled","value":"Native summary of the recorded conversation."}),
             "before_tool_call"=>match event["value"]["text"].as_str(){
@@ -779,6 +848,23 @@ rpi_plugin_sdk::export_plugin!(|api| {
         {
             return 1;
         }
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").is_some()
+        && rpi_plugin_sdk::register_agent_before_settle(api, fixture_policy, std::ptr::null_mut())
+            != 0
+    {
+        return 1;
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_MESSAGE_END").is_some()
+        && rpi_plugin_sdk::register_message_end(api, fixture_policy, std::ptr::null_mut()) != 0
+    {
+        return 1;
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_INPUT_END").is_some()
+        && rpi_plugin_sdk::register_message_end_input(api, fixture_policy, std::ptr::null_mut())
+            != 0
+    {
+        return 1;
     }
     if std::env::var_os("RPI_PLUGIN_STUB_POLICY").is_some() {
         for kind in [
@@ -843,6 +929,7 @@ rpi_plugin_sdk::export_plugin!(|api| {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-execution-mode":"sequential","x-rpi-exposure":exposure,"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
             } else if contract {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
+                "x-rpi-renderer":{"renderShell":"self","renderCall":{"label":"Echo input","fields":["text"]},"renderResult":{"label":"Echo reply","blocks":[{"type":"badge","field":"ui"},{"type":"progress","field":"completion"},{"type":"table","field":"files","columns":["name","lines"]},{"type":"list","field":"warnings"},{"type":"text","field":"summary"}]}},
                 "x-rpi-default-active":std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_none(),
                 "x-rpi-output-schema":{"type":"object","properties":{"echo":{"type":"string"}},"required":["echo"]},
                 "x-rpi-annotations":{"readOnlyHint":true,"openWorldHint":false},

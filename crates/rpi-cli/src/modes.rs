@@ -850,19 +850,22 @@ where
             loop {
                 let received = tokio::select! {
                     _ = stop.cancelled() => {
-                        while let Ok(event) = execution_events.try_recv() {
-                            crate::rpc::execution::forward(&out, event, correlated_execution).await;
+                        while let Ok((event, presentation)) = execution_events.try_recv_with_presentation() {
+                            crate::rpc::execution::forward(&out, event, correlated_execution, presentation).await;
                         }
                         break;
                     }
-                    event = execution_events.recv() => event,
+                    event = execution_events.recv_with_presentation() => event,
                 };
-                let Some(event) = received else { break };
+                let Some((event, presentation)) = received else {
+                    break;
+                };
                 if reset_cache.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     cache.reset();
                 }
                 let miss = crate::rpc::execution::cache_miss(&mut cache, &event);
-                crate::rpc::execution::forward(&out, event, correlated_execution).await;
+                crate::rpc::execution::forward(&out, event, correlated_execution, presentation)
+                    .await;
                 if let Some(miss) = miss {
                     write_line(&out, &miss).await;
                 }
@@ -1212,6 +1215,9 @@ where
                     &mut model_catalog,
                 )
                 .await;
+                if let Some(ui) = &extension_ui {
+                    ui.reload_finished();
+                }
                 eprintln!("[rpi] reload: {}", outcome.summary);
                 for detail in outcome.details {
                     eprintln!("[rpi] reload: {detail}");
@@ -2310,6 +2316,9 @@ where
                             (controller_selected_tools || !external_names.is_empty()).then_some(external_names.as_slice()),
                             &mut oauth_snapshot, &mut model_catalog,
                         ).await;
+                        if let Some(ui) = &extension_ui {
+                            ui.reload_finished();
+                        }
                         Ok(serde_json::json!({"summary":outcome.summary,
                             "details":outcome.details,"hadWarnings":outcome.had_warnings,
                             "hadErrors":outcome.had_errors}))
@@ -3724,7 +3733,7 @@ async fn rpc_context_usage(lane: &Arc<dyn AgentLane>, harness: &AgentHarness) ->
 pub(crate) async fn context_estimate(
     harness: &AgentHarness,
 ) -> Result<rpi_harness::compaction::ContextUsageEstimate, String> {
-    use rpi_harness::compaction::{build_session_context, estimate_context_tokens};
+    use rpi_harness::compaction::build_session_context;
     use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
     if let Some(estimate) = harness.context_usage().await.map_err(|e| e.to_string())? {
         return Ok(estimate);
@@ -3739,9 +3748,7 @@ pub(crate) async fn context_estimate(
         )
         .await
         .map_err(|e| e.to_string())?;
-    Ok(estimate_context_tokens(
-        &build_session_context(&entries).messages,
-    ))
+    Ok(build_session_context(&entries).estimated_usage())
 }
 
 pub(crate) fn context_usage_json(
@@ -4717,6 +4724,10 @@ mod tests {
 
     impl ReloadRpc {
         async fn start() -> Self {
+            Self::start_with_skills(false).await
+        }
+
+        async fn start_with_skills(skills: bool) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let agent = temp.path().join("agent");
             std::fs::create_dir(&agent).unwrap();
@@ -4725,7 +4736,7 @@ mod tests {
                 trust_override: Some(false),
                 no_session: true,
                 no_extensions: true,
-                no_skills: true,
+                no_skills: !skills,
                 no_prompt_templates: true,
                 no_context_files: true,
                 ..crate::args::Args::default()
@@ -4857,6 +4868,57 @@ mod tests {
             "plugin reload stayed pending while controller tools were configured"
         );
         rpc.assert_controller_tool_kept(4).await;
+        rpc.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_client_without_a_shell_refreshes_skills_after_a_plugin_reload() {
+        let changes = |output: &RpcOutput| {
+            output
+                .messages()
+                .iter()
+                .filter(|m| m["type"] == "extension_commands_changed")
+                .count()
+        };
+        let mut rpc = ReloadRpc::start_with_skills(true).await;
+        let configured = rpc
+            .command(
+                1,
+                serde_json::json!({"type": "configure_extension_ui", "commandChanges": true}),
+            )
+            .await;
+        assert_eq!(configured["data"]["commandChanges"], true, "{configured}");
+        let mut seen = 0;
+        let skill = rpc._temp.path().join("agent/skills/added");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: added\ndescription: Added while running\n---\nBody\n",
+        )
+        .unwrap();
+        assert_eq!(rpc.mailbox.signal(), Ok(()));
+        // Query only in response to an event, as a client would. This session
+        // has no plugins, so only the finished reload can report the change.
+        let refreshed = async {
+            for id in 2.. {
+                while changes(&rpc.output) == seen {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                seen = changes(&rpc.output);
+                let page = rpc
+                    .command(
+                        id,
+                        serde_json::json!({"type": "get_context_inventory", "group": "skills", "name": "added"}),
+                    )
+                    .await;
+                if page["data"].to_string().contains("Added while running") {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), refreshed)
+            .await
+            .expect("a command change must follow the installed skills");
         rpc.finish().await;
     }
 

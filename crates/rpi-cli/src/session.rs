@@ -260,6 +260,26 @@ Current working directory: {cwd}"
     )
 }
 
+/// Keep only the generated prefix replaceable. Explicit prompts never opt in,
+/// and appended instructions and project files remain byte-for-byte intact.
+fn tool_prompt_generator(
+    sources: &PromptSources,
+    composed: &str,
+    cwd: &str,
+    replayed: bool,
+    metadata: BTreeMap<String, ToolPromptMetadata>,
+) -> Option<rpi_harness::agent_harness::ToolPromptGenerator> {
+    if !sources.generated {
+        return None;
+    }
+    let suffix = composed.strip_prefix(sources.base.trim())?.to_owned();
+    let cwd = cwd.to_owned();
+    Some(Arc::new(move |names| {
+        let base = default_system_prompt_with_tool_prompts(&cwd, replayed, names, &metadata);
+        format!("{}{suffix}", base.trim())
+    }))
+}
+
 /// Take metadata from the same winning extension definitions used for tool
 /// merging, including empty metadata for overrides. Called on startup/reload.
 fn extension_tool_prompt_metadata(
@@ -665,10 +685,22 @@ fn prepare_extensions_inner(
 ) -> Result<PreparedExtensions, BuildError> {
     let shared_host = host_plugin_images.is_some();
     crate::native_durable::experimental_epoch::policy(args).map_err(BuildError::HarnessCreate)?;
-    let resource_leases = crate::resource_management::host_leases_for(home, cwd)
-        .map_err(BuildError::HarnessCreate)?;
-    let publication_leases = crate::resource_management::startup_publication_leases(home, cwd)
-        .map_err(BuildError::HarnessCreate)?;
+    // An isolated print run has no project resources to discover or reload.
+    // Do not introduce .rpi lock files into the model's working directory.
+    // Existing scopes (including transaction journals) still take both locks.
+    let isolated_print = !shared_host
+        && args.print
+        && args.mode != crate::args::Mode::Rpc
+        && args.no_session
+        && args.no_extensions
+        && args.no_skills
+        && args.no_prompt_templates
+        && args.no_context_files
+        && args.resource_config.is_none()
+        && args.resource_transition.is_none();
+    let (resource_leases, publication_leases) =
+        crate::resource_management::session_startup_leases(home, cwd, isolated_print)
+            .map_err(BuildError::HarnessCreate)?;
     let preflight_prepare = StartupSpan::start(Phase::PreflightPrepare);
     let (
         resource_selection,
@@ -1049,8 +1081,9 @@ pub async fn build_prepared(
     // `env_dyn` is shared between the tool context (moved in) and the resource
     // loaders below (borrowed); clone one branch so both hold a reference.
     let file_io = Arc::new(rpi_tools::file_io::FileIORouter::new());
-    let ctx =
-        ExecutionToolContext::new(env_dyn.clone(), Some(mut_env)).with_file_io(file_io.clone());
+    let ctx = ExecutionToolContext::new(env_dyn.clone(), Some(mut_env))
+        .with_bash_labels(!args.print || args.mode == crate::args::Mode::Rpc)
+        .with_file_io(file_io.clone());
 
     validate_durable_extensions(&extension_session).map_err(BuildError::HarnessCreate)?;
     let durable_binding = Arc::new(std::sync::OnceLock::new());
@@ -1319,6 +1352,13 @@ pub async fn build_prepared(
     }
 
     let system_prompt = prompt_sources.compose(&context_block);
+    let prompt_generator = tool_prompt_generator(
+        &prompt_sources,
+        &system_prompt,
+        &cwd_str,
+        prior_reasoning_replayed,
+        prompt_metadata,
+    );
 
     // ---- Debug: dump the resolved system-prompt sections (verification) ----
     // A verification affordance for Part-A resource discovery: prints the
@@ -1542,6 +1582,10 @@ pub async fn build_prepared(
         ),
         require_native_durable: args.native_durable,
         stream_options: AgentHarnessStreamOptions {
+            cache_retention: saved_settings
+                .cache_retention
+                .clone()
+                .and_then(|value| serde_json::from_value(value).ok()),
             timeout: args.timeout,
             stream_idle_timeout: args.stream_idle_timeout.or_else(|| {
                 saved_settings
@@ -1605,7 +1649,9 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
-    harness.enable_live_prompts(prompt_sources.generated);
+    harness
+        .set_tool_prompt_generator(prompt_generator)
+        .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
     harness
         .set_follow_tool_registry(resource_selection.is_none())
         .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
@@ -2711,6 +2757,7 @@ where
     let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env.clone();
     let mut_env: Arc<dyn rpi_tools::MutatingEnv> = env.clone();
     let tool_ctx = rpi_tools::ExecutionToolContext::new(env_dyn.clone(), Some(mut_env))
+        .with_bash_labels(!effective_args.print || effective_args.mode == crate::args::Mode::Rpc)
         .with_file_io(ctx.file_io.clone());
     // Reuse the binding installed in the durable context hook at startup;
     // constructing a fresh OnceLock here would register a durable tool that
@@ -2954,6 +3001,13 @@ where
     );
     prompt_sources.record_context_files(&context_files);
     let system_prompt = prompt_sources.compose(&context_block);
+    let prompt_generator = tool_prompt_generator(
+        &prompt_sources,
+        &system_prompt,
+        &cwd_str,
+        prior_reasoning_replayed,
+        prompt_metadata,
+    );
 
     // ---- Rebuild the emitter (TeeEmitter over fresh ExtensionEmitter) ----
     let emitter: Arc<dyn rpi_agent::AgentEmitter> = match extension_session.snapshot_arc() {
@@ -2978,7 +3032,6 @@ where
             Some(prompt_templates.clone())
         },
     };
-    let _ = harness.set_resources(resources).await;
     let _ = harness.set_agent_emitter(Some(emitter)).await;
     let _ = harness
         .set_models(build_models_with_extensions_for_reload(
@@ -3017,12 +3070,14 @@ where
     }
 
     if let Err(error) = harness
-        .set_tools_and_prompt_with_continuations(
+        .install_tool_prompt(
             tools,
             reload_selection.active,
             Some(system_prompt),
             prompt_sources.generated,
             &reload_selection.continue_live_selections,
+            prompt_generator,
+            Some(resources),
         )
         .await
     {
@@ -3690,6 +3745,30 @@ fn activate_plugin_routes(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if !session.is_empty() {
+        if let Err(e) = load_plugin_routes(home, "plugin-usage.json")
+            .and_then(|grants| session.activate_plugin_usage(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-usage.json: {e}"));
+        }
+        let drafts = load_plugin_routes(home, "plugin-context-drafts.json").unwrap_or_else(|e| {
+            warnings.push(format!("warning: plugin-context-drafts.json: {e}"));
+            Vec::new()
+        });
+        if let Err(e) = load_plugin_routes(home, "plugin-before-settle.json").and_then(|grants| {
+            session.activate_before_settle_drafts(grants, drafts, context.clone())
+        }) {
+            warnings.push(format!("warning: plugin-before-settle.json: {e}"));
+        }
+        if let Err(e) = load_plugin_routes(home, "plugin-generated-edits.json")
+            .and_then(|grants| session.activate_generated_edits(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-generated-edits.json: {e}"));
+        }
+        if let Err(e) = load_plugin_routes(home, "plugin-input-edits.json")
+            .and_then(|grants| session.activate_input_edits(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-input-edits.json: {e}"));
+        }
         if let Err(e) = load_plugin_routes(home, "plugin-tool-outcomes.json")
             .and_then(|grants| session.activate_tool_outcomes(&grants, context.clone()))
         {
@@ -4816,6 +4895,50 @@ mod runtime_session_tests;
 mod tests {
     use super::*;
     use rpi_harness::types::ToolReplay;
+
+    #[tokio::test]
+    async fn isolated_print_leaves_clean_projects_untouched_and_respects_existing_locks() {
+        use crate::resource_management::mutation_lease;
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let global = cwd.join("agent");
+        let project = cwd.join(".rpi");
+        let home = crate::config::AgentHome::from_option(Some(global.clone())).unwrap();
+        let mut args = Args {
+            print: true,
+            mode: crate::args::Mode::Json,
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let prepared = prepare_extensions(&home, &args, &cwd, true).unwrap();
+        assert!(!project.exists());
+        assert!(mutation_lease(&global).is_err());
+        drop(prepared);
+        assert!(mutation_lease(&global).is_ok());
+        assert!(!project.exists());
+
+        args.no_skills = false;
+        let prepared = prepare_extensions(&home, &args, &cwd, true).unwrap();
+        assert!(project.join(".resource-lease").exists());
+        assert!(project
+            .join(crate::install::NATIVE_PACKAGES_LOCK_FILE)
+            .exists());
+        assert!(mutation_lease(&project).is_err());
+        drop(prepared);
+
+        args.no_skills = true;
+        let exclusive = mutation_lease(&project).unwrap();
+        assert!(prepare_extensions(&home, &args, &cwd, true).is_err());
+        drop(exclusive);
+        let prepared = prepare_extensions(&home, &args, &cwd, true).unwrap();
+        assert!(mutation_lease(&project).is_err());
+        drop(prepared);
+        assert!(mutation_lease(&project).is_ok());
+    }
 
     #[tokio::test]
     async fn shell_path_follows_each_explicit_home_at_startup_and_reload() {

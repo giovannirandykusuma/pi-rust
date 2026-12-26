@@ -137,6 +137,18 @@ impl ProviderHooks for ExtensionProviderHooks {
         mut event: serde_json::Value,
         signal: tokio_util::sync::CancellationToken,
     ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<serde_json::Value>, String>> {
+        // Decorating an event must never turn a different run's generated
+        // message into one owned by this hook's session.
+        if kind == "message_end_edit"
+            && self.context.as_ref().is_some_and(|context| {
+                context
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|id| event["sessionId"] != id)
+            })
+        {
+            return Box::pin(async { Err("generated editor session mismatch".into()) });
+        }
         self.decorate(&mut event);
         Box::pin(crate::execution_hook::apply(
             self.snapshot.clone(),
@@ -241,6 +253,7 @@ impl ProviderHooks for ExtensionProviderHooks {
             "streamIdleTimeoutMs": opts.stream_idle_timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             "headers": opts.headers,
             "metadata": opts.metadata,
+            "cacheRetention":opts.cache_retention,
             "maxTokens": opts.max_tokens,
             "temperature": opts.temperature,
             // (B) the model-facing messages, so observers (e.g. rpi-langfuse)
@@ -501,6 +514,7 @@ mod tests {
         );
         let request: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
         assert_eq!(request["pricingAvailable"], false);
+        assert_eq!(request["cacheRetention"], "short");
         let mut model = model;
         model.cost_configured = true;
         hooks.before_request(&model, &ctx, &opts);
